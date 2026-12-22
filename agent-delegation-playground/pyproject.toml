@@ -1,0 +1,18 @@
+[project]
+name = "keycloak-agent-delegation-playground"
+version = "0.1.0"
+description = "Keycloak as the authorization server for a multi-hop agent delegation chain (A2A + MCP), as described in the Keycloak blog post"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "a2a-sdk[http-server]>=1.3.0",
+    "httpx>=0.28",
+    "httpx2>=2.10",
+    "mcp>=2.3.0",
+    "pyjwt[crypto]>=2.10",
+    "python-multipart>=0.0.32",
+    "uvicorn>=0.34",
+]
+
+[tool.uv]
+package = false

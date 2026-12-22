@@ -1,0 +1,135 @@
+# The whole playground: two Keycloak servers, three agents and two MCP servers.
+#
+#   docker compose up -d --wait      start (set DELEGATION=on in .env to turn on act / may_act)
+#   docker compose run --rm demo     run the chain once as alice and print every hop
+#   docker compose down -v           stop and remove everything
+#
+# All services share the network namespace of the `net` service. So `http://localhost:<port>` is the same address for
+# Keycloak, for the agents and for your browser, and the URLs in the tokens match the article.
+
+x-agent: &agent
+  build: .
+  image: keycloak-agent-delegation-playground
+  network_mode: service:net
+  depends_on:
+    keycloak-a: {condition: service_started}
+    keycloak-b: {condition: service_started}
+    net: {condition: service_healthy}  # healthy = both Keycloak realms are ready
+  restart: on-failure
+
+services:
+  # Owns the shared network namespace. A small fixed image, so that rebuilding the agents never recreates it.
+  net:
+    image: alpine:3.22
+    command: ["sleep", "infinity"]
+    init: true
+    ports:
+      - "127.0.0.1:18080:18080"  # Keycloak A (realm a2a), admin console: admin / admin
+      - "127.0.0.1:18081:18081"  # Keycloak B (realm reports), admin console: admin / admin
+      - "127.0.0.1:10001:10001"  # Server Agent
+      - "127.0.0.1:10002:10002"  # Client Agent: open http://localhost:10002 in your browser
+      - "127.0.0.1:10003:10003"  # MCP Server A
+      - "127.0.0.1:10005:10005"  # MCP Server B
+      - "127.0.0.1:10006:10006"  # Analyst Agent
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:18080/realms/a2a && wget -q -O /dev/null http://localhost:18081/realms/reports"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 20s
+
+  keycloak-a:
+    image: quay.io/keycloak/keycloak:26.8
+    network_mode: service:net
+    command: ["start-dev", "--import-realm", "--http-port=18080",
+              "--features=token-exchange-delegation,parameterized-scopes,cimd,resource-indicators"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./keycloak/realm-a2a.json:/opt/keycloak/data/import/realm-a2a.json:ro,z  # z: allow access on SELinux hosts (Fedora, RHEL)
+
+  keycloak-b:
+    image: quay.io/keycloak/keycloak:26.8
+    network_mode: service:net
+    command: ["start-dev", "--import-realm", "--http-port=18081", "--features=cimd,resource-indicators"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./keycloak/realm-reports.json:/opt/keycloak/data/import/realm-reports.json:ro,z  # z: allow access on SELinux hosts (Fedora, RHEL)
+
+  server-agent:
+    <<: *agent
+    command: ["python", "server_agent.py"]
+    environment:
+      DELEGATION: ${DELEGATION:-off}
+    healthcheck: &health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:10001/.well-known/agent-card.json', timeout=3)"]
+      interval: 3s
+      retries: 20
+
+  client-agent:
+    <<: *agent
+    command: ["python", "client_agent.py"]
+    environment:
+      KEY_DIR: /keys
+    volumes:
+      - keys:/keys
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:10002/client-metadata.json', timeout=3)"]
+
+  mcp-server-a:
+    <<: *agent
+    command: ["python", "mcp_server.py"]
+    environment:
+      TRUST_DOMAIN: a
+      DELEGATION: ${DELEGATION:-off}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:10003/.well-known/oauth-protected-resource/mcp', timeout=3)"]
+
+  mcp-server-b:
+    <<: *agent
+    command: ["python", "mcp_server.py"]
+    environment:
+      TRUST_DOMAIN: b
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:10005/.well-known/oauth-protected-resource/mcp', timeout=3)"]
+
+  analyst-agent:
+    <<: *agent
+    command: ["python", "analyst_agent.py"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:10006/.well-known/agent-card.json', timeout=3)"]
+
+  # Tools, started on demand with `docker compose run --rm <name>`.
+  demo:
+    <<: *agent
+    profiles: [tools]
+    command: ["python", "demo.py"]
+    restart: "no"
+    depends_on: &all-agents
+      server-agent: {condition: service_healthy}
+      client-agent: {condition: service_healthy}
+      mcp-server-a: {condition: service_healthy}
+      mcp-server-b: {condition: service_healthy}
+      analyst-agent: {condition: service_healthy}
+
+  e2e:
+    <<: *agent
+    profiles: [tools]
+    command: ["python", "scripts/e2e_test.py"]
+    restart: "no"
+    depends_on: *all-agents
+    environment:
+      KEY_DIR: /keys
+      DELEGATION: ${DELEGATION:-off}
+    volumes:
+      - keys:/keys
+
+volumes:
+  keys:
